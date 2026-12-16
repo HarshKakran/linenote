@@ -28,7 +28,9 @@ Sending to a pull request needs the `gh` CLI, signed in, on a branch that has an
 
 ### Changes pane
 
-Run `/changes` to open the pane. The terminal needs fullscreen mode for panes.
+Run `/changes` to open the pane. The terminal needs fullscreen mode for panes. The top line names the repository (`host:path` in remote mode) and branch being shown. If a git call fails, the pane shows its error instead of the diff.
+
+The pane refreshes when a turn ends and shortly after each Edit, Write, NotebookEdit or Bash call. Press `f` or run `/changes refresh` to refresh it yourself.
 
 | Key | Does |
 | --- | --- |
@@ -39,21 +41,37 @@ Run `/changes` to open the pane. The terminal needs fullscreen mode for panes.
 | `u` twice | undo the open file |
 | `t` | switch the target between Claude and the PR |
 | `f` | refresh |
+| `m` | show the rest of a long diff (past 600 lines) |
 | `s` | submit every pending comment |
 
 Commands do the same from the prompt:
 
 ```
 /changes                       open the pane
+/changes refresh               refresh it now
 /changes submit                send pending comments to the current target
 /changes submit --pr           send them as a PR review
 /changes submit --claude       send them to Claude
 /changes target pr|claude      set the default target (remembered)
 /changes scope turn|session|uncommitted|branch
-/changes undo <path>           undo one file
+/changes undo <path> [--yes]   undo one file (asks first unless --yes)
 ```
 
-Comments that were sent to Claude disappear once the lines they were on change, so you can see what is still open.
+Comments follow their lines when the file changes elsewhere, the way PR comments do. Once a line a comment is on changes, a comment that was sent to Claude disappears, and a pending one is marked outdated and listed under the diff.
+
+Undo writes the file's current content to git's object database before restoring it. The message gives the `git cat-file -p <blob> > <path>` command that brings it back.
+
+### Settings
+
+Set these in `/config` under linenote, or in settings.json under `pluginConfigs.linenote.options`:
+
+| Option | Default | Does |
+| --- | --- | --- |
+| `remoteHost` | empty | Run every git call through `ssh <host>`, to review work on a dev VM. The ssh login must work without a prompt (`BatchMode`). |
+| `remoteRoot` | empty | The repository's path on that host, such as `~/src/app`. Needed with `remoteHost`. |
+| `sshMultiplex` | on | Share one ssh connection between calls (`ControlMaster`, socket in `~/.ssh`). |
+| `refreshAfterEdits` | on | Refresh after editing tool calls, not only when the turn ends. |
+| `defaultBranch` | empty | What the Branch view diffs against. Empty: `origin/HEAD`, then `origin/main`, `origin/master`, `main`, `master`. |
 
 ### Comments on Claude's replies
 
@@ -65,14 +83,14 @@ Reply comments always go to Claude, since they are not about lines in the PR.
 
 ## How it works
 
-Each turn start takes a snapshot of the working tree as a git tree object, using a separate index file, so your own index and stash are never touched. The pane diffs against that snapshot (last turn), the first one (session), `HEAD` (uncommitted) or the merge base with the default branch (branch). Undo restores a file from the same base.
+Each turn start takes a snapshot of the working tree as a git tree object. It copies your index to a temporary file, stages into the copy only the paths `git status` reports as changed, writes the tree, and deletes the copy. Your own index and stash are never touched. `git status` uses the fsmonitor and untracked cache where they are set up, so this stays fast in large repositories. The pane diffs against that snapshot (last turn), the first one (session), `HEAD` (uncommitted) or the merge base with the default branch (branch). Undo restores a file from the same base.
 
 Nothing is copied from Claude Code's built-in `/diff` panel; linenote is written from scratch.
 
 ## Develop
 
 ```
-npm test           # unit tests for the pure helpers
+npm test           # unit tests, plus register.js run against temporary git repos
 npm run validate   # claude plugin validate
 ```
 

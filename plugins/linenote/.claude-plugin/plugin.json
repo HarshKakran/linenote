@@ -2,8 +2,48 @@
   "name": "linenote",
   "version": "0.1.0",
   "description": "Review what Claude changed and comment on single lines of the diff or of Claude's replies. Comments go to Claude by default, or to the GitHub pull request.",
-  "author": { "name": "HarshKakran" },
+  "author": {
+    "name": "HarshKakran"
+  },
   "repository": "https://github.com/HarshKakran/linenote",
   "license": "MIT",
-  "keywords": ["review", "diff", "comments", "pull-request", "mod"]
+  "keywords": [
+    "review",
+    "diff",
+    "comments",
+    "pull-request",
+    "mod"
+  ],
+  "userConfig": {
+    "remoteHost": {
+      "type": "string",
+      "title": "Remote host",
+      "description": "Run every git call through ssh on this host (for example dev), to review work on a dev VM. Leave empty to use the local repository.",
+      "default": ""
+    },
+    "remoteRoot": {
+      "type": "string",
+      "title": "Remote repository path",
+      "description": "Path of the repository on the remote host, such as ~/src/app. Needed with remoteHost.",
+      "default": ""
+    },
+    "sshMultiplex": {
+      "type": "boolean",
+      "title": "Reuse one ssh connection",
+      "description": "In remote mode, share one ssh connection between git calls (ControlMaster, socket under ~/.ssh).",
+      "default": true
+    },
+    "refreshAfterEdits": {
+      "type": "boolean",
+      "title": "Refresh after edits",
+      "description": "Refresh the open pane after each Edit, Write, NotebookEdit or Bash call, not only when the turn ends.",
+      "default": true
+    },
+    "defaultBranch": {
+      "type": "string",
+      "title": "Default branch",
+      "description": "Branch the Branch view diffs against, such as origin/main. Empty: origin/HEAD, then origin/main, origin/master, main, master.",
+      "default": ""
+    }
+  }
 }
