@@ -27,6 +27,7 @@ const SCOPES = [
 // Repository and snapshots
 let root = null // repository root, or null outside git
 let gitDir = null
+let branch = '' // current branch, or "detached at <sha>"
 let sessionSnap = null // tree of the working tree when the session started
 let turnSnap = null // tree of the working tree when the last turn started
 
@@ -41,6 +42,7 @@ let comments = [] // { id, path, location, snippet, lines, body, sent }
 let reviewed = {} // path -> blob hash when it was marked reviewed
 let confirmUndo = null // path waiting for a second press to undo
 let status = '' // one line under the header
+let error = '' // the last git failure, shown in place of the diff
 let loading = false
 let nextId = 1
 
@@ -66,17 +68,32 @@ async function findRoot($) {
   return root
 }
 
+// The first line of a failed git call's error, for the pane.
+function failure(what, r) {
+  const msg = ((r && (r.stderr || r.stdout)) || '').trim().split('\n')[0]
+  return what + ' failed' + (msg ? ': ' + msg : ' (exit ' + (r ? r.exitCode : '?') + ')')
+}
+
+async function currentBranch($) {
+  const b = await git($, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  if (b.exitCode === 0) return b.stdout.trim()
+  const sha = await git($, ['rev-parse', '--short', 'HEAD'])
+  return sha.exitCode === 0 ? 'detached at ' + sha.stdout.trim() : 'no commits yet'
+}
+
 // Snapshot the whole working tree (tracked and untracked, minus ignored
 // files) as a git tree object, without touching the real index.
+// Resolves to { tree } or { error }.
 async function snapshot($) {
-  if (!(await findRoot($))) return null
+  if (!(await findRoot($))) return { error: 'Not a git repository.' }
   const idx = gitDir + '/linenote.index'
   await $.process.run(['cp', gitDir + '/index', idx], { cwd: root }).catch(() => null)
   const env = { GIT_INDEX_FILE: idx }
   const add = await git($, ['add', '-A'], env)
-  if (add.exitCode !== 0) return null
+  if (add.exitCode !== 0) return { error: failure('git add (snapshot)', add) }
   const tree = await git($, ['write-tree'], env)
-  return tree.exitCode === 0 ? tree.stdout.trim() : null
+  if (tree.exitCode !== 0) return { error: failure('git write-tree (snapshot)', tree) }
+  return { tree: tree.stdout.trim() }
 }
 
 async function baseOf($, which) {
@@ -113,11 +130,16 @@ async function refresh($) {
     return
   }
   loading = true
+  error = ''
   $.ui.invalidate('ui.render')
-  const now = await snapshot($)
+  branch = await currentBranch($)
+  const snap = await snapshot($)
+  const now = snap.tree
   const base = await baseOf($, scope)
-  const d = now ? await git($, ['diff', '--no-color', '--no-ext-diff', '-M', base, now]) : { exitCode: 1, stdout: '' }
-  files = d.exitCode === 0 ? parseDiff(d.stdout) : []
+  const d = now ? await git($, ['diff', '--no-color', '--no-ext-diff', '-M', base, now]) : null
+  if (!now) error = snap.error
+  else if (d.exitCode !== 0) error = failure('git diff ' + base.slice(0, 12) + '..' + now.slice(0, 12), d)
+  files = !error ? parseDiff(d.stdout) : []
   if (!files.find((f) => f.path === current)) current = files.length ? files[0].path : null
   if (anchor && anchor.path !== current) clearSelection()
 
@@ -140,7 +162,7 @@ async function refresh($) {
   comments = kept
 
   loading = false
-  status = files.length ? '' : 'No changes in this view.'
+  status = error ? '' : files.length ? '' : 'No changes in this view.'
   $.ui.invalidate('ui.render')
 }
 
@@ -312,7 +334,7 @@ function numberCell(l) {
 export function register(on) {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
-    sessionSnap = await snapshot($)
+    sessionSnap = (await snapshot($)).tree || null
     turnSnap = sessionSnap
     const saved = await $.store.get('target')
     if (saved === 'pr' || saved === 'claude') target = saved
@@ -343,7 +365,7 @@ export function register(on) {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       const snap = await snapshot($)
-      if (snap) turnSnap = snap
+      if (snap.tree) turnSnap = snap.tree
     }
     return next(e)
   })
@@ -415,7 +437,12 @@ export function register(on) {
     const redraw = () => $.ui.invalidate('ui.render')
     const children = []
 
-    // Header: scope, where comments go, refresh
+    // Header: which repository and branch, then scope, where comments go, refresh
+    if (root) {
+      children.push(
+        Text({ dimColor: true, wrap: 'truncate-start', children: [root + '  ·  ' + (branch || '…')] }),
+      )
+    }
     children.push(
       Box({
         flexDirection: 'row',
@@ -447,6 +474,7 @@ export function register(on) {
       }),
     )
     if (loading) children.push(Text({ dimColor: true, children: ['Loading…'] }))
+    if (error) children.push(Text({ color: 'red', wrap: 'wrap', children: [error] }))
     if (status) children.push(Text({ dimColor: true, children: [status] }))
 
     // File list
