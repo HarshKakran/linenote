@@ -64,14 +64,16 @@ export function parseDiff(text) {
 }
 
 // Flatten a file's hunks into display rows, with a stable index per line.
-export function rowsOf(file) {
+// Past `limit` lines the rest is replaced by one 'cut' row saying how many
+// lines it hides.
+export function rowsOf(file, limit = MAX_LINES_PER_FILE) {
   const rows = []
   let i = 0
   for (const h of file.hunks) {
     rows.push({ type: 'hunk', header: h.header })
     for (const l of h.lines) {
-      if (i >= MAX_LINES_PER_FILE) {
-        rows.push({ type: 'cut' })
+      if (i >= limit) {
+        rows.push({ type: 'cut', hidden: lineCount(file) - i })
         return rows
       }
       rows.push({ type: 'line', index: i++, ...l })
@@ -84,7 +86,12 @@ export function rowsOf(file) {
 export function linesBetween(file, a, b) {
   const lo = Math.min(a, b)
   const hi = Math.max(a, b)
-  return rowsOf(file).filter((r) => r.type === 'line' && r.index >= lo && r.index <= hi)
+  return rowsOf(file, Infinity).filter((r) => r.type === 'line' && r.index >= lo && r.index <= hi)
+}
+
+// How many diff lines a file has in all.
+export function lineCount(file) {
+  return file.hunks.reduce((n, h) => n + h.lines.length, 0)
 }
 
 // "src/a.ts:12" or "src/a.ts:12-15", using new line numbers where the
@@ -133,8 +140,10 @@ export function feedbackPrompt(comments) {
 
 // The body of a GitHub pull request review that carries each comment
 // inline where it can. Lines that only exist on the old side go on LEFT.
+// Outdated comments (their lines changed since) go in the review body.
 export function prReviewPayload(comments, commitId) {
-  const inline = comments.map((c) => {
+  const outdated = comments.filter((c) => c.outdated)
+  const inline = comments.filter((c) => !c.outdated).map((c) => {
     const news = c.lines.map((l) => l.new).filter((n) => n != null)
     const side = news.length ? 'RIGHT' : 'LEFT'
     const nums = news.length ? news : c.lines.map((l) => l.old).filter((n) => n != null)
@@ -147,30 +156,127 @@ export function prReviewPayload(comments, commitId) {
     }
     return out
   })
-  const payload = { event: 'COMMENT', body: 'Review comments from linenote.', comments: inline }
+  let body = 'Review comments from linenote.'
+  if (outdated.length) body += '\n\n' + outdated.map(bodyEntry).join('\n\n')
+  const payload = { event: 'COMMENT', body, comments: inline }
   if (commitId) payload.commit_id = commitId
   return payload
+}
+
+function bodyEntry(c) {
+  return '**' + c.location + '**\n```diff\n' + c.snippet + '\n```\n' + c.body
 }
 
 // Fallback when GitHub refuses inline comments (for example, lines that
 // are not part of the pull request's diff): every comment in the body.
 export function prReviewBodyOnly(comments, commitId) {
-  const body = comments
-    .map((c) => '**' + c.location + '**\n```diff\n' + c.snippet + '\n```\n' + c.body)
-    .join('\n\n')
+  const body = comments.map(bodyEntry).join('\n\n')
   const payload = { event: 'COMMENT', body: 'Review comments from linenote:\n\n' + body }
   if (commitId) payload.commit_id = commitId
   return payload
 }
 
-// A comment counts as resolved once its added or unchanged lines are no
-// longer in the file as they were. Comments on removed lines resolve when
-// the file changes at all.
-export function isResolved(comment, currentText, hashChanged) {
-  const kept = comment.lines.filter((l) => l.kind !== '-').map((l) => l.text)
-  if (!kept.length) return hashChanged
-  if (currentText == null) return true
-  return !currentText.includes(kept.join('\n'))
+// Parse `git diff -U0` output into the changed ranges of the old file:
+// [{ oldStart, oldCount, newCount }], in order.
+export function parseHunkRanges(text) {
+  const out = []
+  for (const raw of text.split('\n')) {
+    const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw)
+    if (!m) continue
+    out.push({
+      oldStart: Number(m[1]),
+      oldCount: m[2] == null ? 1 : Number(m[2]),
+      newCount: m[4] == null ? 1 : Number(m[4]),
+    })
+  }
+  return out
+}
+
+// Where line `n` of the old file is in the new one, given the ranges from
+// parseHunkRanges; null when that line was changed or deleted.
+export function mapLine(ranges, n) {
+  let offset = 0
+  for (const r of ranges) {
+    // A pure insertion (oldCount 0) sits after line oldStart
+    const before = r.oldCount === 0 ? n <= r.oldStart : n < r.oldStart
+    if (before) break
+    if (r.oldCount > 0 && n < r.oldStart + r.oldCount) return null
+    offset += r.newCount - r.oldCount
+  }
+  return n + offset
+}
+
+// Move a comment's lines to where they are in the file's new version.
+// Resolves to the moved lines, or null when any line it is on (added or
+// unchanged) was itself changed or deleted. A comment on removed lines
+// only has nothing to follow, so it counts as changed once the file is.
+export function remapLines(lines, ranges) {
+  if (!lines.some((l) => l.new != null)) return null
+  const out = []
+  for (const l of lines) {
+    if (l.new == null) {
+      out.push(l)
+      continue
+    }
+    const n = mapLine(ranges, l.new)
+    if (n == null) return null
+    out.push({ ...l, new: n })
+  }
+  return out
+}
+
+// Paths `git status --porcelain=v1 -z --no-renames` lists: changed,
+// deleted and untracked files, worktree against the index.
+export function changedPaths(text) {
+  const out = []
+  for (const entry of text.split('\0')) {
+    if (entry.length > 3) out.push(entry.slice(3))
+  }
+  return out
+}
+
+// `git ls-tree -z` output as { path: objectId } for blobs.
+export function parseLsTree(text) {
+  const out = {}
+  for (const entry of text.split('\0')) {
+    const m = /^\d+ blob ([0-9a-f]+)\t(.*)$/s.exec(entry)
+    if (m) out[m[2]] = m[1]
+  }
+  return out
+}
+
+// The default branch out of `git for-each-ref --format=%(refname:short)`
+// over the usual candidates, best first; null when none exists.
+export function pickDefaultBranch(text) {
+  const have = new Set(text.split('\n').map((l) => l.trim()).filter(Boolean))
+  for (const ref of ['origin/main', 'origin/master', 'main', 'master']) if (have.has(ref)) return ref
+  return null
+}
+
+// A path inside the repository: relative, with no '..' segment.
+export function isSafeRelPath(path) {
+  if (!path || path.startsWith('/') || path.includes('\0')) return false
+  return !path.split('/').some((seg) => seg === '..')
+}
+
+// Quote one word for a POSIX shell.
+export function shellQuote(word) {
+  if (/^[A-Za-z0-9_\-+=.,:/@%]+$/.test(word)) return word
+  return "'" + String(word).replace(/'/g, "'\\''") + "'"
+}
+
+// The command line ssh runs on the remote host: cd into `dir` (a leading
+// "~/" stays the remote home), set `env`, run `argv`.
+export function remoteCommand(dir, argv, env) {
+  const parts = []
+  if (dir) {
+    const d = dir === '~' ? '"$HOME"' : dir.startsWith('~/') ? '"$HOME"/' + shellQuote(dir.slice(2)) : shellQuote(dir)
+    parts.push('cd ' + d + ' &&')
+  }
+  const vars = Object.entries(env || {})
+  if (vars.length) parts.push('env', ...vars.map(([k, v]) => k + '=' + shellQuote(v)))
+  parts.push(...argv.map(shellQuote))
+  return parts.join(' ')
 }
 
 // Parse the argument string of /changes into a subcommand and its rest.

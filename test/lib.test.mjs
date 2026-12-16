@@ -2,7 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   parseDiff, rowsOf, linesBetween, locationOf, feedbackPrompt,
-  prReviewPayload, prReviewBodyOnly, isResolved, parseArgs,
+  prReviewPayload, prReviewBodyOnly, parseArgs, parseHunkRanges, mapLine, remapLines,
+  changedPaths, parseLsTree, pickDefaultBranch, isSafeRelPath, shellQuote, remoteCommand,
+  MAX_LINES_PER_FILE,
 } from '../plugins/linenote/hooks/lib.js'
 
 const DIFF = `diff --git a/src/a.js b/src/a.js
@@ -76,13 +78,77 @@ test('prReviewPayload puts comments on the right side and range', () => {
   assert.match(b.body, /\*\*src\/a\.js:2\*\*/)
 })
 
-test('isResolved', () => {
-  const kept = { lines: [{ kind: '+', text: 'const b = 3' }] }
-  assert.equal(isResolved(kept, 'const b = 3\n', false), false)
-  assert.equal(isResolved(kept, 'const b = 5\n', true), true)
-  const gone = { lines: [{ kind: '-', text: 'old' }] }
-  assert.equal(isResolved(gone, 'x', false), false)
-  assert.equal(isResolved(gone, 'x', true), true)
+test('mapLine follows lines across insertions, deletions and changes', () => {
+  // old 1-10; insert 2 lines after 2; change line 5; delete lines 8-9
+  const ranges = parseHunkRanges([
+    '@@ -2,0 +3,2 @@', '+a', '+b',
+    '@@ -5 +7 @@', '-x', '+y',
+    '@@ -8,2 +9,0 @@', '-p', '-q',
+  ].join('\n'))
+  assert.deepEqual(ranges, [
+    { oldStart: 2, oldCount: 0, newCount: 2 },
+    { oldStart: 5, oldCount: 1, newCount: 1 },
+    { oldStart: 8, oldCount: 2, newCount: 0 },
+  ])
+  assert.equal(mapLine(ranges, 1), 1)
+  assert.equal(mapLine(ranges, 2), 2)
+  assert.equal(mapLine(ranges, 3), 5)
+  assert.equal(mapLine(ranges, 5), null)
+  assert.equal(mapLine(ranges, 6), 8)
+  assert.equal(mapLine(ranges, 8), null)
+  assert.equal(mapLine(ranges, 10), 10)
+})
+
+test('remapLines moves a comment, or reports its lines changed', () => {
+  const lines = [{ kind: '-', old: 4, new: null, text: 'o' }, { kind: '+', old: null, new: 6, text: 'n' }]
+  const moved = remapLines(lines, parseHunkRanges('@@ -1,0 +2,3 @@'))
+  assert.deepEqual(moved.map((l) => l.new), [null, 9])
+  assert.equal(remapLines(lines, parseHunkRanges('@@ -6 +6 @@')), null)
+  // A line equal to one elsewhere in the file does not keep it alive (the old includes() bug)
+  assert.equal(remapLines([{ kind: '+', new: 3, text: '}' }], parseHunkRanges('@@ -3 +3 @@')), null)
+  // Removed lines only: nothing to follow
+  assert.equal(remapLines([{ kind: '-', old: 2, new: null, text: 'x' }], []), null)
+})
+
+test('rowsOf says how many lines it cut, and shows all with no limit', () => {
+  const big = { hunks: [{ header: '@@', lines: Array.from({ length: MAX_LINES_PER_FILE + 5 }, (_, i) => ({ kind: '+', old: null, new: i + 1, text: '' })) }] }
+  const rows = rowsOf(big)
+  assert.deepEqual(rows[rows.length - 1], { type: 'cut', hidden: 5 })
+  assert.equal(rowsOf(big, Infinity).filter((r) => r.type === 'line').length, MAX_LINES_PER_FILE + 5)
+  assert.equal(linesBetween(big, MAX_LINES_PER_FILE + 2, MAX_LINES_PER_FILE + 3).length, 2)
+})
+
+test('git output parsers', () => {
+  assert.deepEqual(changedPaths(' M a.js\0?? dir/new file.txt\0D  gone\0'), ['a.js', 'dir/new file.txt', 'gone'])
+  assert.deepEqual(parseLsTree('100644 blob abc123\ta b.js\x00040000 tree def\tdir\0'), { 'a b.js': 'abc123' })
+  assert.equal(pickDefaultBranch('main\norigin/master\n'), 'origin/master')
+  assert.equal(pickDefaultBranch('main\n'), 'main')
+  assert.equal(pickDefaultBranch(''), null)
+})
+
+test('isSafeRelPath', () => {
+  assert.ok(isSafeRelPath('src/a..b.js'))
+  assert.ok(!isSafeRelPath('../x'))
+  assert.ok(!isSafeRelPath('a/../../x'))
+  assert.ok(!isSafeRelPath('/etc/passwd'))
+})
+
+test('remoteCommand quotes for the remote shell', () => {
+  assert.equal(shellQuote("it's"), "'it'\\''s'")
+  assert.equal(
+    remoteCommand('~/src/my app', ['git', 'add', '--pathspec-from-file=-'], { GIT_INDEX_FILE: '/r/.git/x y' }),
+    `cd "$HOME"/'src/my app' && env GIT_INDEX_FILE='/r/.git/x y' git add --pathspec-from-file=-`,
+  )
+  assert.equal(remoteCommand('', ['git', 'status']), 'git status')
+})
+
+test('prReviewPayload sends outdated comments in the body', () => {
+  const p = prReviewPayload([
+    { path: 'a', lines: [{ kind: '+', new: 1 }], body: 'ok' },
+    { path: 'a', lines: [{ kind: '+', new: 2 }], body: 'old', outdated: true, location: 'a:2 (outdated)', snippet: '+x' },
+  ])
+  assert.equal(p.comments.length, 1)
+  assert.match(p.body, /a:2 \(outdated\)/)
 })
 
 test('parseArgs', () => {
