@@ -1,0 +1,9 @@
+{
+  "name": "linenote",
+  "version": "0.1.0",
+  "description": "Review what Claude changed and comment on single lines of the diff or of Claude's replies. Comments go to Claude by default, or to the GitHub pull request.",
+  "author": { "name": "HarshKakran" },
+  "repository": "https://github.com/HarshKakran/linenote",
+  "license": "MIT",
+  "keywords": ["review", "diff", "comments", "pull-request", "mod"]
+}

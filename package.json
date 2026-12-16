@@ -1,0 +1,9 @@
+{
+  "name": "linenote",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "validate": "claude plugin validate plugins/linenote && claude plugin validate ."
+  }
+}

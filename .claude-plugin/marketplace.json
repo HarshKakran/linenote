@@ -1,0 +1,14 @@
+{
+  "name": "linenote",
+  "owner": { "name": "HarshKakran" },
+  "metadata": {
+    "description": "Review what Claude changed and comment on single lines, in the terminal and in Claude Desktop."
+  },
+  "plugins": [
+    {
+      "name": "linenote",
+      "source": "./plugins/linenote",
+      "description": "Changes pane with line comments, reviewed marks and per-file undo. Comments go to Claude or to the GitHub PR."
+    }
+  ]
+}
